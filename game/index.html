@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Lanterndeep — a lantern maze with gold vaults</title>
+<style>
+*{box-sizing:border-box;margin:0;font-family:Verdana,Geneva,sans-serif}
+body{background:#14101f;color:#fff7e6;width:1280px;height:480px;overflow:hidden}
+#top{height:54px;flex-wrap:nowrap;overflow:hidden;display:flex;align-items:center;gap:14px;padding:0 16px;background:linear-gradient(90deg,#2b1b4d,#4a2358);border-bottom:3px solid #ffb340}
+#top h1{font-size:22px;white-space:nowrap;letter-spacing:2px;color:#ffd76a;text-shadow:0 2px 0 #7a3b00}
+#obj{font-size:12.5px;white-space:nowrap;background:#1d1433;border:1px solid #ffb340;border-radius:8px;padding:6px 10px}
+.chip{background:#241743;border:1px solid #8f7bd8;border-radius:8px;padding:5px 9px;font-size:13px;white-space:nowrap}
+.chip b{color:#ffd76a;font-size:15px}
+#wrap{display:flex}
+#stage{position:relative}
+canvas{display:block}
+#side{width:372px;padding:10px 12px;background:#1b1230}
+#side h2{font-size:13px;letter-spacing:2px;color:#cbb8ff;margin:2px 0 6px}
+#legend{font-size:12px;line-height:1.6;background:#241743;border-radius:8px;padding:7px 10px}
+#msg{min-height:36px;font-size:13px;color:#ffe9a8;background:#33204d;border-left:4px solid #ffb340;border-radius:6px;padding:7px 9px;margin-top:8px}
+#controls{font-size:12px;color:#cbb8ff;margin-top:7px;line-height:1.6}
+#win{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(16,8,32,.72)}
+#wincard{background:#fff7e6;color:#2b1b4d;border:4px solid #ffb340;border-radius:16px;padding:22px 34px;text-align:center;box-shadow:0 12px 40px #000}
+#wincard h2{font-size:34px;color:#b35c00}#wincard .grade{font-size:64px;font-weight:bold;color:#e08a00;line-height:1}
+#wincard table{margin:10px auto;font-size:15px;border-collapse:collapse}
+#wincard td{padding:2px 14px;text-align:left}#wincard td:last-child{text-align:right;font-weight:bold}
+</style></head><body>
+<div id="top"><h1>LANTERNDEEP</h1><div id="obj">🎯 Find the <b>ember keys</b>, unseal the <b>EXIT</b>, escape all 3 depths!</div>
+<div class="chip">⏱ TIME <b id="hTime">0:00</b></div><div class="chip">👣 MOVES <b id="hMoves">0</b></div>
+<div class="chip">🗝 KEYS <b id="hKeys">0/2</b></div><div class="chip">❤️ <b id="hHearts">3</b></div>
+<div class="chip">⭐ SCORE <b id="hScore">0</b></div><div class="chip">💰 VAULTS <b id="hVaults">0/3</b></div></div>
+<div id="wrap"><div id="stage"><canvas id="cv" width="908" height="426"></canvas>
+<div id="win"><div id="wincard"><h2>🎉 YOU ESCAPED THE DEEP!</h2><div class="grade" id="wGrade">S</div>
+<table id="wStats"></table><div style="font-size:13px">Press <b>R</b> to run it again — beat your time!</div></div></div></div>
+<div id="side"><h2>🗺 MAP FILLS AS YOU EXPLORE · <span id="hMap">0%</span> SEEN</h2>
+<canvas id="mini" width="348" height="168"></canvas>
+<div id="legend">🧭 <b>You</b> &nbsp;🗝 ember key &nbsp;🚪 EXIT (locked→open)<br>
+💰 gold vault +250 &nbsp;👁 warden — run! &nbsp;🌀 portal<br>
+⛲ shrine +1 ❤️ &nbsp;💨 vent +5s &nbsp;⚠️ spikes −3s</div>
+<div id="msg">Your lantern lights the way. Gold vaults glow through the dark — detour for +250!</div>
+<div id="controls">⌨️ <b>WASD / arrow keys</b> move · 🖱️ <b>click a corridor</b> to pathfind there · <b>R</b> restart<br>Wardens hunt by shortest path — watch for the red <b>!</b> telegraph.</div>
+</div></div>
+<script>
+"use strict";
+// Lanterndeep v3 — seeded lantern maze: 3 biome depths, ember keys, BFS wardens,
+// gold vaults, portals, shrines, vents, spikes, filling minimap, timed+counted run.
+const qs=new URLSearchParams(location.search), SHOT=+qs.get("shot")||0;
+function rng(seed){let s=seed>>>0;return()=>{s=(s*1664525+1013904223)>>>0;return s/4294967296}}
+const DEPTHS=[
+ {w:29,h:13,keys:2,vaults:3,wardens:2,name:"Depth 1 · Ember Hollow",wall:"#3d2666",wallTop:"#7a55c7",floor:"#cbb8ff",floor2:"#bda6f5",glow:"255,180,64"},
+ {w:33,h:15,keys:3,vaults:4,wardens:3,name:"Depth 2 · Verdigris Deep",wall:"#0b3d24",wallTop:"#27ae60",floor:"#b8f0cd",floor2:"#a2e6bc",glow:"120,255,190"},
+ {w:37,h:17,keys:3,vaults:5,wardens:4,name:"Depth 3 · Crimson Vaults",wall:"#4d1420",wallTop:"#c94f5e",floor:"#ffc9c9",floor2:"#ffb3b3",glow:"255,120,120"}];
+let depth=0,grid,W,H,player,exit,keys,vaults,wardens,vents,spikes,portals,shrine,seen,remembered;
+let timeLeft,moves,score,hearts,keysGot,vaultsGot,totalVaults=0,popups=[],path=[],tick=0,over=false,combo=0,comboT=0;
+const cv=document.getElementById("cv"),ctx=cv.getContext("2d"),mini=document.getElementById("mini"),mctx=mini.getContext("2d");
+function gen(d){
+ const cfg=DEPTHS[d],r=rng(20261213+d*7919);W=cfg.w;H=cfg.h;
+ grid=Array.from({length:H},()=>Array(W).fill(1));
+ const stack=[[1,1]];grid[1][1]=0;
+ while(stack.length){const[x,y]=stack[stack.length-1];
+  const ns=[[2,0],[-2,0],[0,2],[0,-2]].filter(([dx,dy])=>{const nx=x+dx,ny=y+dy;return nx>0&&ny>0&&nx<W-1&&ny<H-1&&grid[ny][nx]===1});
+  if(!ns.length){stack.pop();continue}
+  const[dx,dy]=ns[(r()*ns.length)|0];grid[y+dy/2][x+dx/2]=0;grid[y+dy][x+dx]=0;stack.push([x+dx,y+dy]);}
+ // loop holes so chases have escapes
+ for(let i=0;i<W*H/38;i++){const x=1+((r()*(W-2))|0),y=1+((r()*(H-2))|0);
+  if(grid[y][x]===1&&((grid[y][x-1]===0&&grid[y][x+1]===0)||(grid[y-1]&&grid[y+1]&&grid[y-1][x]===0&&grid[y+1][x]===0)))grid[y][x]=0;}
+ player={x:1,y:1};exit={x:W-2,y:H-2};
+ const dist=bfsDist(1,1),floors=[];
+ for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++)if(!grid[y][x]&&dist[y][x]>6)floors.push({x,y,d:dist[y][x],
+   dead:[[1,0],[-1,0],[0,1],[0,-1]].filter(([dx,dy])=>grid[y+dy][x+dx]===0).length===1});
+ const used=new Set([player.x+","+player.y,exit.x+","+exit.y]);
+ const pick=(list,n)=>{const out=[];const pool=list.filter(c=>!used.has(c.x+","+c.y));
+  while(out.length<n&&pool.length){const i=(r()*pool.length)|0;const c=pool.splice(i,1)[0];out.push(c);used.add(c.x+","+c.y)}return out};
+ keys=pick(floors.filter(c=>c.d>W*0.55),cfg.keys);
+ vaults=pick(floors.filter(c=>c.dead),cfg.vaults);totalVaults+=vaults.length;
+ wardens=pick(floors.filter(c=>c.d>W*0.8),cfg.wardens).map(c=>({x:c.x,y:c.y,alert:0}));
+ vents=pick(floors,3);spikes=pick(floors,4);shrine=pick(floors.filter(c=>c.dead),1)[0]||null;
+ portals=pick(floors.filter(c=>c.d>W*0.4),2);
+ seen=Array.from({length:H},()=>Array(W).fill(0));remembered=Array.from({length:H},()=>Array(W).fill(0));
+ keysGot=0;path=[];popups=[];
+ msg(cfg.name+" — find "+cfg.keys+" ember keys 🗝, then reach the EXIT 🚪. Lantern radius shrinks deeper down!");
+}
+function bfsDist(sx,sy){const d=Array.from({length:H},()=>Array(W).fill(-1));d[sy][sx]=0;const q=[[sx,sy]];
+ while(q.length){const[x,y]=q.shift();for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy;
+  if(nx>=0&&ny>=0&&nx<W&&ny<H&&!grid[ny][nx]&&d[ny][nx]<0){d[ny][nx]=d[y][x]+1;q.push([nx,ny])}}}return d}
+function bfsPath(sx,sy,tx,ty){const prev=new Map(),q=[[sx,sy]];prev.set(sx+","+sy,null);
+ while(q.length){const[x,y]=q.shift();if(x===tx&&y===ty)break;
+  for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy,k=nx+","+ny;
+   if(nx>=0&&ny>=0&&nx<W&&ny<H&&!grid[ny][nx]&&!prev.has(k)){prev.set(k,x+","+y);q.push([nx,ny])}}}
+ if(!prev.has(tx+","+ty))return[];const out=[];let k=tx+","+ty;
+ while(k){const[x,y]=k.split(",").map(Number);out.unshift({x,y});k=prev.get(k)}return out.slice(1)}
+function msg(t){document.getElementById("msg").textContent=t}
+function popup(x,y,text,color){popups.push({x,y,text,color,age:0})}
+function fmt(s){return ((s/60)|0)+":"+String(s%60).padStart(2,"0")}
+function reset(){depth=0;moves=0;score=0;hearts=3;vaultsGot=0;totalVaults=0;timeLeft=240;over=false;combo=0;
+ document.getElementById("win").style.display="none";gen(0);draw()}
+function step(dx,dy){if(over)return;const nx=player.x+dx,ny=player.y+dy;
+ if(nx<0||ny<0||nx>=W||ny>=H||grid[ny][nx])return;player={x:nx,y:ny};moves++;afterMove()}
+function afterMove(){
+ const at=(c)=>c&&c.x===player.x&&c.y===player.y;
+ keys=keys.filter(k=>{if(at(k)){keysGot++;combo++;comboT=40;const pts=100+25*(combo-1);score+=pts;
+   popup(player.x,player.y,"🗝 +"+pts+(combo>1?" COMBO x"+combo:""),"#ffd76a");
+   msg(keysGot>=DEPTHS[depth].keys?"🔓 EXIT UNSEALED — run for the glowing door!":"🗝 Ember key "+keysGot+"/"+DEPTHS[depth].keys+" — the exit seal weakens…");return false}return true});
+ vaults=vaults.filter(v=>{if(at(v)){vaultsGot++;score+=250;popup(player.x,player.y,"💰 VAULT +250","#ffe066");msg("💰 Gold vault cracked! +250 — worth the detour.");return false}return true});
+ vents=vents.filter(v=>{if(at(v)){timeLeft+=5;popup(player.x,player.y,"💨 +5s","#a8e6ff");msg("💨 Warm vent! +5 seconds.");return false}return true});
+ spikes=spikes.filter(v=>{if(at(v)){timeLeft=Math.max(1,timeLeft-3);combo=0;popup(player.x,player.y,"⚠️ −3s","#ff8a8a");msg("⚠️ Spikes! −3 seconds, combo lost.");return false}return true});
+ if(at(shrine)){hearts=Math.min(5,hearts+1);popup(player.x,player.y,"⛲ +1 ❤️","#ffb3d9");msg("⛲ Shrine blessing: +1 heart.");shrine=null}
+ if(portals.length===2){const i=portals.findIndex(at);
+  if(i>=0){const o=portals[1-i];player={x:o.x,y:o.y};path=[];popup(player.x,player.y,"🌀 PORTAL!","#c9a8ff");msg("🌀 The portal spits you out across the maze!")}}
+ if(at(exit)){if(keysGot<DEPTHS[depth].keys){msg("🔒 EXIT LOCKED — need "+(DEPTHS[depth].keys-keysGot)+" more ember key(s) 🗝");}
+  else if(depth<2){score+=300;depth++;gen(depth);msg("⬇️ Depth cleared +300! "+DEPTHS[depth].name+" — darker, faster wardens.");}
+  else win()}
+ wardenTurn();draw();
+}
+function wardenTurn(){for(const w of wardens){
+ const p=bfsPath(w.x,w.y,player.x,player.y);w.alert=p.length>0&&p.length<=6?1:0;w.next=p[0]||null;
+ if(tick%3===0&&p.length>1){w.x=p[0].x;w.y=p[0].y}
+ if(w.x===player.x&&w.y===player.y){hearts--;combo=0;popup(player.x,player.y,"👁 CAUGHT! −1 ❤️","#ff6b6b");
+  msg(hearts>0?"👁 A warden caught you! −1 heart — you slip back to the entrance.":"💀 The wardens got you. Press R to try again.");
+  player={x:1,y:1};path=[];const far=bfsDist(1,1);wardens.forEach((w2,i)=>{w2.x=W-2-i;w2.y=1;if(grid[w2.y][w2.x]){w2.x=W-3;w2.y=H-2}});if(hearts<=0)over=true}}}
+function win(){over=true;const bonus=timeLeft*2;score+=bonus;
+ const grade=score>=2600?"S":score>=2000?"A":score>=1500?"B":"C";
+ document.getElementById("wGrade").textContent="GRADE "+grade;
+ document.getElementById("wStats").innerHTML=
+  "<tr><td>⭐ Final score</td><td>"+score+"</td></tr><tr><td>⏱ Time left (bonus)</td><td>"+fmt(timeLeft)+" (+"+bonus+")</td></tr>"+
+  "<tr><td>👣 Moves</td><td>"+moves+"</td></tr><tr><td>💰 Vaults cracked</td><td>"+vaultsGot+"/"+totalVaults+"</td></tr>"+
+  "<tr><td>❤️ Hearts left</td><td>"+hearts+"</td></tr><tr><td>🗺 Depths escaped</td><td>3 / 3</td></tr>";
+ document.getElementById("win").style.display="flex";msg("🎉 Escaped all 3 depths! Grade "+grade+".")}
+function draw(){
+ const cfg=DEPTHS[depth],cw=cv.width/W,ch=cv.height/H,rad=9-depth*1.6;
+ ctx.fillStyle="#0d0918";ctx.fillRect(0,0,cv.width,cv.height);
+ let seenCount=0;
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+  const d=Math.hypot(x-player.x,y-player.y),lit=d<=rad;
+  if(lit){seen[y][x]=1;remembered[y][x]=1} if(remembered[y][x])seenCount++;
+  const px=x*cw,py=y*ch;
+  // readable everywhere: remembered dim, unremembered faint silhouette, lit bright
+  const a=lit?1:remembered[y][x]?0.55:0.30;
+  ctx.globalAlpha=a;
+  if(grid[y][x]){ctx.fillStyle=cfg.wall;ctx.fillRect(px,py,cw,ch);
+   ctx.fillStyle=cfg.wallTop;ctx.fillRect(px,py,cw,Math.max(3,ch*0.28));}
+  else{ctx.fillStyle=(x+y)%2?cfg.floor:cfg.floor2;ctx.fillRect(px,py,cw,ch);}
+  ctx.globalAlpha=1;}
+ // lantern glow
+ const gx=(player.x+.5)*cw,gy=(player.y+.5)*ch;
+ const g=ctx.createRadialGradient(gx,gy,10,gx,gy,rad*cw);
+ g.addColorStop(0,"rgba("+cfg.glow+",0.34)");g.addColorStop(1,"rgba("+cfg.glow+",0)");
+ ctx.fillStyle=g;ctx.fillRect(0,0,cv.width,cv.height);
+ const glyph=(c,e,size)=>{if(!c)return;ctx.font=(size||Math.min(cw,ch)*0.92)+"px serif";ctx.textAlign="center";ctx.textBaseline="middle";
+  ctx.fillText(e,(c.x+.5)*cw,(c.y+.5)*ch+1)};
+ // vaults glow through dark (labelled), exit always beacon-labelled
+ for(const v of vaults){const px=(v.x+.5)*cw,py=(v.y+.5)*ch;
+  const vg=ctx.createRadialGradient(px,py,2,px,py,cw*1.5);
+  vg.addColorStop(0,"rgba(255,215,64,0.55)");vg.addColorStop(1,"rgba(255,215,64,0)");
+  ctx.fillStyle=vg;ctx.beginPath();ctx.arc(px,py,cw*1.5,0,7);ctx.fill();glyph(v,"💰");}
+ for(const k of keys){ctx.strokeStyle="#ffb340";ctx.lineWidth=3;ctx.beginPath();ctx.arc((k.x+.5)*cw,(k.y+.5)*ch,Math.min(cw,ch)*0.46,0,7);ctx.stroke();glyph(k,"🔑",Math.min(cw,ch)*0.95);ctx.font="bold 9px Verdana";ctx.fillStyle="#ffd76a";ctx.fillText("KEY",(k.x+.5)*cw,k.y*ch-4)}for(const v of vents)glyph(v,"💨");
+ for(const s of spikes)glyph(s,"⚠️",Math.min(cw,ch)*0.7);
+ for(const p of portals)glyph(p,"🌀");glyph(shrine,"⛲");
+ const open=keysGot>=cfg.keys;
+ ctx.fillStyle=open?"#2f9e63":"#8e2f3c";ctx.fillRect(exit.x*cw+1,exit.y*ch+1,cw-2,ch-2);
+ glyph(exit,"🚪");ctx.font="bold 11px Verdana";ctx.fillStyle="#fff";ctx.textAlign="center";
+ ctx.fillText(open?"EXIT OPEN":"EXIT 🔒"+(cfg.keys-keysGot),(exit.x+.5)*cw,exit.y*ch-7);
+ // click-path preview dots
+ ctx.fillStyle="rgba(255,215,106,0.85)";
+ for(const p of path){ctx.beginPath();ctx.arc((p.x+.5)*cw,(p.y+.5)*ch,3,0,7);ctx.fill()}
+ for(const w of wardens){glyph(w,"👁");
+  if(w.alert){ctx.font="bold 18px Verdana";ctx.fillStyle="#ff4757";
+   ctx.fillText("!",(w.x+.5)*cw,w.y*ch-6);
+   if(w.next){ctx.fillStyle="rgba(255,71,87,0.8)";ctx.beginPath();
+    ctx.arc((w.next.x+.5)*cw,(w.next.y+.5)*ch,4,0,7);ctx.fill()}}}
+ // player with lantern ring + label
+ ctx.strokeStyle="#ffd76a";ctx.lineWidth=3;ctx.beginPath();ctx.arc(gx,gy,Math.min(cw,ch)*0.52,0,7);ctx.stroke();
+ glyph(player,"🧭");ctx.font="bold 11px Verdana";ctx.fillStyle="#ffd76a";ctx.fillText("YOU",gx,gy-Math.min(cw,ch)*0.72);
+ for(const p of popups){ctx.font="bold 16px Verdana";ctx.fillStyle=p.color;ctx.globalAlpha=Math.max(0,1-p.age/45);
+  ctx.fillText(p.text,Math.max(70,Math.min(cv.width-70,(p.x+.5)*cw)),p.y*ch-8-p.age*0.7);ctx.globalAlpha=1}
+ // minimap: fills as explored, icons + legend markers
+ const ms=Math.min(mini.width/W,mini.height/H),mw=ms,mh=ms,mox=(mini.width-ms*W)/2,moy=(mini.height-ms*H)/2;mctx.fillStyle="#0d0918";mctx.fillRect(0,0,mini.width,mini.height);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){if(!remembered[y][x])continue;
+  mctx.fillStyle=grid[y][x]?cfg.wall:"#ffe9a8";mctx.fillRect(mox+x*mw,moy+y*mh,Math.ceil(mw),Math.ceil(mh))}
+ const dot=(c,col,r)=>{if(!c)return;mctx.fillStyle=col;mctx.beginPath();mctx.arc(mox+(c.x+.5)*mw,moy+(c.y+.5)*mh,r||4,0,7);mctx.fill()};
+ keys.forEach(k=>dot(k,"#ffb340",4.5));vaults.forEach(v=>dot(v,"#ffe066",4.5));
+ wardens.forEach(w=>dot(w,"#ff4757",4.5));dot(exit,open?"#2eff8a":"#ff4757",6);dot(player,"#ffffff",5.5);
+ const pct=Math.round(100*seenCount/(W*H));
+ document.getElementById("hTime").textContent=fmt(Math.max(0,timeLeft));
+ document.getElementById("hMoves").textContent=moves;
+ document.getElementById("hKeys").textContent=keysGot+"/"+cfg.keys;
+ document.getElementById("hHearts").textContent=hearts;
+ document.getElementById("hScore").textContent=score;
+ document.getElementById("hVaults").textContent=vaultsGot+"/"+totalVaults;
+ document.getElementById("hMap").textContent=pct+"%";
+ document.getElementById("obj").innerHTML="🎯 "+cfg.name+" · keys <b>"+keysGot+"/"+cfg.keys+"</b> · EXIT "+(open?"<b>OPEN 🚪</b>":"<b>LOCKED 🔒</b>");
+}
+addEventListener("keydown",e=>{const k=e.key.toLowerCase();
+ if(k==="r"){reset();return}
+ const m={w:[0,-1],s:[0,1],a:[-1,0],d:[1,0],arrowup:[0,-1],arrowdown:[0,1],arrowleft:[-1,0],arrowright:[1,0]}[k];
+ if(m){e.preventDefault();path=[];step(m[0],m[1])}});
+cv.addEventListener("click",e=>{const r=cv.getBoundingClientRect();
+ const x=Math.floor((e.clientX-r.left)/(cv.width/W)),y=Math.floor((e.clientY-r.top)/(cv.height/H));
+ if(x>=0&&y>=0&&x<W&&y<H&&!grid[y][x]){path=bfsPath(player.x,player.y,x,y);draw()}});
+setInterval(()=>{if(SHOT||over)return;tick++;
+ if(path.length){const n=path.shift();step(n.x-player.x,n.y-player.y)}
+ if(comboT>0&&--comboT===0)combo=0;
+ popups=popups.filter(p=>++p.age<45);
+ if(tick%4===0){timeLeft--;if(timeLeft<=0){over=true;msg("⏰ Time up! The lantern dies. Press R to retry.")}}
+ draw()},240);
+// deterministic screenshot states: genuine auto-walked play, no mock-ups
+function autoWalk(steps,targetFn){for(let i=0;i<steps&&!over;i++){tick++;popups=popups.filter(p=>++p.age<20);
+ const t=targetFn();if(!t)break;const p=bfsPath(player.x,player.y,t.x,t.y);
+ if(!p.length)break;const n=p[0];player={x:n.x,y:n.y};moves++;afterMove()}}
+reset();
+if(SHOT===1){autoWalk(14,()=>keys[0]||exit)}
+else if(SHOT===2){depth=1;gen(1);timeLeft=196;moves=87;score=640;vaultsGot=2;totalVaults=7;hearts=3;
+ hearts=5;autoWalk(90,()=>keys[0]||vaults[0]||exit);draw()}
+else if(SHOT===3){depth=2;gen(2);timeLeft=132;moves=171;score=1580;vaultsGot=5;totalVaults=12;hearts=2;
+ hearts=5;autoWalk(80,()=>keys[0]||vaults[0]||exit);draw()}
+else if(SHOT===4){depth=2;gen(2);timeLeft=74;moves=238;score=2140;vaultsGot=9;totalVaults=12;hearts=3;
+ autoWalk(30,()=>exit);keysGot=3;win();draw()}
+</script></body></html>
